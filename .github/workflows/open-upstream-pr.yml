@@ -1,0 +1,111 @@
+# Opens a pull request on shrincsnet/shrincs.review for a branch of this fork, when a hands-off
+# cycle thread asks for it with an issue in this fork. It lets cloud threads, which cannot reach
+# the upstream repository, submit without Jesse opening the PR by hand.
+#
+# Request format: an issue whose title starts with "[open-pr] " and whose body is
+#
+#   branch: t/TASK-123456/123456
+#   commit: <40-hex sha the thread pushed>
+#   title: TASK-123456 lead-research: <title>
+#   ---
+#   <the PR body, markdown, to the end of the issue>
+#
+# Only issues opened by the logins in the ALLOWED_OPENERS repository variable count (space
+# separated, default JesseMarkowitz-Research); the fork is public, so anyone else is ignored.
+# The token in the UPSTREAM_PR_TOKEN secret (classic, public_repo, on JesseMarkowitz-Research)
+# opens the PR. The workflow answers with a comment "opened-pr: <number> <url>" or
+# "open-pr-failed: <reason>" and closes the issue.
+#
+# This file lives on the fork's default branch; issue events always run the default branch's copy.
+name: open-upstream-pr
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: open-upstream-pr
+  cancel-in-progress: false
+
+jobs:
+  open:
+    if: >-
+      startsWith(github.event.issue.title, '[open-pr] ') &&
+      contains(format(' {0} ', vars.ALLOWED_OPENERS || 'JesseMarkowitz-Research'), format(' {0} ', github.event.issue.user.login))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      UPSTREAM: shrincsnet/shrincs.review
+      FORK: ${{ github.repository }}
+      FORK_OWNER: ${{ github.repository_owner }}
+      ISSUE: ${{ github.event.issue.number }}
+    steps:
+      - name: Parse and check the request
+        id: req
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          printf '%s' "$ISSUE_BODY" | tr -d '\r' > raw.md
+          head_part=$(awk '/^---$/{exit} {print}' raw.md)
+          awk 'f{print} /^---$/ && !f {f=1}' raw.md > body.md
+          branch=$(printf '%s\n' "$head_part" | sed -n 's/^branch: *//p' | head -1)
+          commit=$(printf '%s\n' "$head_part" | sed -n 's/^commit: *//p' | head -1)
+          title=$(printf '%s\n' "$head_part" | sed -n 's/^title: *//p' | head -1)
+          [[ "$branch" =~ ^t/TASK-[0-9]+/[0-9]+(/[A-Z]+-[0-9]+)?$ ]] || fail "branch name not a t/TASK-n/lease branch: '$branch'"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "commit missing or not a full sha"
+          [[ "$title" =~ ^TASK-[0-9]+\  ]] || fail "title must start with the TASK id"
+          [ -s body.md ] || fail "empty PR body"
+          [ "$(wc -c < body.md)" -le 60000 ] || fail "PR body over 60 KB"
+          # The branch must exist in this fork, at exactly the commit the thread named.
+          head=$(gh api "repos/$FORK/git/ref/heads/$branch" --jq .object.sha 2>/dev/null || true)
+          [ "$head" = "$commit" ] || fail "fork branch head '$head' is not the named commit"
+          # It must be one commit on top of upstream main, touching one record file.
+          cmp=$(gh api "repos/$UPSTREAM/compare/main...$FORK_OWNER:$branch" 2>/dev/null || true)
+          [ -n "$cmp" ] || fail "cannot compare branch with upstream main"
+          ahead=$(jq -r .ahead_by <<<"$cmp"); nfiles=$(jq -r '.files | length' <<<"$cmp")
+          path=$(jq -r '.files[0].filename' <<<"$cmp")
+          [ "$ahead" = 1 ] || fail "branch is $ahead commits ahead of upstream main, expected 1"
+          [ "$nfiles" = 1 ] || fail "branch changes $nfiles files, expected 1"
+          [[ "$path" =~ ^(graveyard|findings|reviews)/ ]] || fail "changed file $path is outside graveyard/, findings/, reviews/"
+          { echo "ok=true"; echo "branch=$branch"; echo "commit=$commit"; } >> "$GITHUB_OUTPUT"
+          printf '%s' "$title" > title.txt
+
+      - name: Open the upstream PR (or find the one already open)
+        id: pr
+        if: steps.req.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          BRANCH: ${{ steps.req.outputs.branch }}
+        run: |
+          set -uo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "reason=UPSTREAM_PR_TOKEN secret is not set" >> "$GITHUB_OUTPUT"; exit 0; }
+          existing=$(gh api "repos/$UPSTREAM/pulls?head=$FORK_OWNER:$BRANCH&state=all" --jq '.[0] | select(.) | "\(.number) \(.html_url)"' 2>/dev/null || true)
+          if [ -n "$existing" ]; then echo "result=$existing" >> "$GITHUB_OUTPUT"; exit 0; fi
+          out=$(gh api -X POST "repos/$UPSTREAM/pulls" \
+                  -f base=main -f head="$FORK_OWNER:$BRANCH" \
+                  -F title=@title.txt -F body=@body.md -F maintainer_can_modify=false 2>&1)
+          num=$(jq -r '.number // empty' <<<"$out" 2>/dev/null || true)
+          if [ -n "$num" ]; then
+            echo "result=$num $(jq -r .html_url <<<"$out")" >> "$GITHUB_OUTPUT"
+          else
+            echo "reason=GitHub refused: $(printf '%s' "$out" | head -c 300 | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Answer on the issue and close it
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.pr.outputs.result }}
+          REASON: ${{ steps.pr.outputs.reason || steps.req.outputs.reason || 'workflow error, see the run log' }}
+        run: |
+          set -uo pipefail
+          if [ -n "$RESULT" ]; then msg="opened-pr: $RESULT"; else msg="open-pr-failed: $REASON"; fi
+          gh api -X POST "repos/$FORK/issues/$ISSUE/comments" -f body="$msg" > /dev/null
+          gh api -X PATCH "repos/$FORK/issues/$ISSUE" -f state=closed > /dev/null
