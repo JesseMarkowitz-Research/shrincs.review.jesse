@@ -1,0 +1,87 @@
+name: Codex codex-batch01-2 PR
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [codex-batch01-2]
+permissions: {}
+concurrency:
+  group: codex-codex-batch01-2-${{ github.event.client_payload.sha || github.run_id }}
+  cancel-in-progress: false
+jobs:
+  codex-batch01-2:
+    if: >-
+      github.repository == 'JesseMarkowitz-Research/shrincs.review.jesse' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == '370062942' &&
+      github.triggering_actor == 'JesseMarkowitz-Research' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify account and process codex-batch01-2 request
+        env:
+          GH_PAT: ${{ secrets.CODEX_SHRINCS_PR_TOKEN }}
+        shell: python
+        run: |
+          import hashlib, json, os, re, urllib.request as http, urllib.parse
+          def check(ok, why):
+              if not ok:
+                  raise SystemExit(why)
+          class NoRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          login = 'JesseMarkowitz-Research'
+          fork = login + '/shrincs.review.jesse'
+          up = 'shrincsnet/shrincs.review'
+          pulls = '/repos/' + up + '/pulls'
+          token = os.environ['GH_PAT']
+          check(token, 'Missing Codex Actions secret')
+          def api(path, data=None):
+              check(data is None or (path == pulls and os.environ['GITHUB_EVENT_NAME'] == 'repository_dispatch'), 'Write blocked')
+              req = http.Request('https://api.github.com' + path,
+                  data=json.dumps(data).encode() if data is not None else None,
+                  headers={'Authorization':'Bearer '+token, 'Content-Type':'application/json'})
+              with http.build_opener(NoRedirect()).open(req, timeout=20) as res:
+                  if path == '/user':
+                      check(res.headers.get('X-OAuth-Scopes','').strip() == 'public_repo', 'Expected public_repo only')
+                  return json.load(res)
+          user = api('/user')
+          check(user['id'] == 370062942 and user['login'] == login, 'Wrong account')
+          repo = api('/repos/'+fork)
+          check(repo['parent']['full_name'] == up and repo['permissions']['push'], 'Wrong fork or permissions')
+          check(not api('/repos/'+up)['archived'], 'Upstream archived')
+          print('Research account, public_repo and fork verified')
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+              raise SystemExit(0)
+          with open(os.environ['GITHUB_EVENT_PATH']) as f:
+              p = json.load(f)['client_payload']
+          branch, sha, title, body = (p[k] for k in ('branch','sha','title','body'))
+          m = re.fullmatch(r't/(TASK-[0-9]+)/(LSE-[0-9]+)', branch)
+          check(m and re.fullmatch('[a-f0-9]{40}',sha), 'Invalid branch or SHA')
+          task, lease = m.groups()
+          check(task in title and len(title.splitlines()) == 1, 'Invalid title')
+          for key, val in [('task',task),('lease',lease),('tool','codex'),('autonomy','autopilot'),('operator_reviewed','no'),('guardrail_encountered','no')]:
+              check(re.findall('^- '+key+': (.*)$', body, re.M) == [val], 'Wrong '+key)
+          data = dict(head=login+':'+branch,base='main',title=title,body=body,maintainer_can_modify=False)
+          digest = hashlib.sha256(json.dumps([up,sha,data],sort_keys=True).encode()).hexdigest()
+          check(p['approved'] == digest == '03b80c1d89d940881a601076f48250d4f1276d4d77783ba328d6561a34d58910', 'Review fingerprint mismatch')
+          query = urllib.parse.urlencode(dict(state='all',head=data['head']))
+          check(api(pulls+'?'+query) == [], 'Existing PR. Stopping.')
+          check(api('/repos/'+fork+'/git/ref/heads/'+branch)['object']['sha'] == sha, 'Branch moved')
+          commit = api('/repos/'+fork+'/commits/'+sha)
+          files = commit['files']
+          check(len(commit['parents'])==1 and len(files)==1 and files[0]['status']=='added','Unexpected diff')
+          path = files[0]['filename']
+          check(re.fullmatch(r'graveyard/GRV-[0-9]+\.md',path) and path in body,'Wrong path')
+          import base64
+          raw = api('/repos/'+fork+'/contents/'+path+'?ref='+sha)
+          front = base64.b64decode(raw['content']).decode().split('---\n',2)[1]
+          for key,val in [('kind','null-result'),('type','graveyard'),('task',task),('lease',lease),('id',path[10:-3])]:
+              check(re.findall('^'+key+': (.*)$',front,re.M)==[val],'Wrong '+key)
+          check('  autonomy: autopilot' in front.splitlines() and '  operator_reviewed: false' in front.splitlines(),'Wrong agent')
+          check(api('/repos/'+fork+'/git/ref/heads/'+branch)['object']['sha']==sha,'Branch moved')
+          number = int(api(pulls,data)['number'])
+          print('Created PR', number)
+          pr = api(pulls+'/'+str(number))
+          check(pr['head']['sha'] == sha and pr['head']['ref'] == branch and pr['head']['repo']['full_name'] == fork
+                and pr['base']['ref'] == 'main' and pr['user']['id'] == 370062942, 'Inspect PR immediately')
