@@ -1,0 +1,119 @@
+# Deletes this fork's finished Claude branches: t/* and r/* branches whose upstream pull request on
+# shrincsnet/shrincs.review is merged or closed. Everything else is kept.
+#
+# A branch is deleted only when ALL of these hold:
+#   1. its name starts with t/ or r/ (main, claude/*, anything else is never touched);
+#   2. its head commit carries exactly one "Agent:" trailer and it starts with "claude-code/"
+#      (Codex commits say "Agent: codex/...", so Codex branches are kept even on t/TASK-*/LSE-* names);
+#   3. upstream has at least one pull request from this branch, none of them is open, and the
+#      closed one's head is exactly the branch's current head (a branch pushed again after its PR
+#      closed is kept);
+#   4. that PR was closed (merged or not) at least MIN_CLOSED_HOURS ago.
+#
+# Safety switch: nothing is deleted until the repository variable BRANCH_CLEANUP_LIVE is "true"
+# (Settings > Secrets and variables > Actions > Variables). Until then every run is a dry run that
+# only lists what it would delete. Delete the variable, or disable this workflow, to stop it.
+#
+# Triggers: daily schedule; "Run workflow" button; or an issue in this fork titled
+# "[cleanup-branches]" opened by an ALLOWED_OPENERS login (a title containing "dry-run" forces a
+# dry run). On an issue trigger the result is posted as a comment and the issue is closed, so cloud
+# threads can ask for a list and read it back.
+#
+# Independent of open-upstream-pr.yml and the codex-*.yml workflows; it changes none of their files.
+name: cleanup-branches
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only list what would be deleted"
+        type: boolean
+        default: true
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: cleanup-branches
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: >-
+      github.event_name != 'issues' ||
+      (startsWith(github.event.issue.title, '[cleanup-branches]') &&
+       contains(format(' {0} ', vars.ALLOWED_OPENERS || 'JesseMarkowitz-Research'), format(' {0} ', github.event.issue.user.login)))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: shrincsnet/shrincs.review
+      FORK: ${{ github.repository }}
+      FORK_OWNER: ${{ github.repository_owner }}
+      MIN_CLOSED_HOURS: "1"
+      LIVE: ${{ vars.BRANCH_CLEANUP_LIVE == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && !(github.event_name == 'issues' && contains(github.event.issue.title, 'dry-run')) }}
+    steps:
+      - name: Decide and delete
+        run: |
+          set -uo pipefail
+          default=$(gh api "repos/$FORK" --jq .default_branch)
+          now=$(date -u +%s)
+          deleted=(); would=(); kept=(); errors=()
+          gh api --paginate "repos/$FORK/branches?per_page=100" --jq '.[] | "\(.name) \(.commit.sha)"' > branches.txt
+          while read -r branch sha; do
+            [ "$branch" = "$default" ] && continue
+            [ "$branch" = main ] && continue
+            [[ "$branch" =~ ^(t|r)/ ]] || continue
+            msg=$(gh api "repos/$FORK/commits/$sha" --jq .commit.message) || { errors+=("$branch: cannot read head commit"); continue; }
+            agents=$(printf '%s\n' "$msg" | grep -E '^Agent:' || true)
+            if [ "$(printf '%s' "$agents" | grep -c '^Agent:')" != 1 ] || [[ ! "$agents" =~ ^Agent:\ *claude-code/ ]]; then
+              kept+=("$branch | not a Claude commit (${agents:-no Agent trailer})"); continue
+            fi
+            prs=$(gh api "repos/$UPSTREAM/pulls?head=$FORK_OWNER:$branch&state=all&per_page=100") || { errors+=("$branch: cannot list upstream PRs"); continue; }
+            if [ "$(jq length <<<"$prs")" = 0 ]; then kept+=("$branch | no upstream PR"); continue; fi
+            if [ "$(jq '[.[] | select(.state == "open")] | length' <<<"$prs")" != 0 ]; then
+              kept+=("$branch | PR $(jq -r '[.[] | select(.state == "open") | .number] | join(",")' <<<"$prs") still open"); continue
+            fi
+            pr=$(jq -c --arg s "$sha" '[.[] | select(.head.sha == $s)] | sort_by(.closed_at) | last // empty' <<<"$prs")
+            if [ -z "$pr" ]; then kept+=("$branch | head moved after its PR closed"); continue; fi
+            num=$(jq -r .number <<<"$pr"); closed=$(jq -r .closed_at <<<"$pr")
+            how=$(jq -r 'if .merged_at then "merged" else "closed unmerged" end' <<<"$pr")
+            age=$(( (now - $(date -u -d "$closed" +%s)) / 3600 ))
+            if [ "$age" -lt "$MIN_CLOSED_HOURS" ]; then kept+=("$branch | PR $num $how under ${MIN_CLOSED_HOURS} h ago"); continue; fi
+            line="$branch | PR $num $how $closed"
+            if [ "$LIVE" = true ]; then
+              # Re-check the head right before deleting, so a branch pushed meanwhile is kept.
+              cur=$(gh api "repos/$FORK/git/ref/heads/$branch" --jq .object.sha 2>/dev/null || true)
+              if [ "$cur" != "$sha" ]; then kept+=("$branch | moved during the run"); continue; fi
+              if gh api -X DELETE "repos/$FORK/git/refs/heads/$branch" >/dev/null; then deleted+=("$line"); else errors+=("$branch: delete failed"); fi
+            else
+              would+=("$line")
+            fi
+          done < branches.txt
+
+          {
+            if [ "$LIVE" = true ]; then echo "## cleanup-branches: LIVE run"; else echo "## cleanup-branches: dry run (nothing deleted)"; fi
+            echo
+            if [ "$LIVE" = true ]; then echo "### Deleted (${#deleted[@]})"; for l in "${deleted[@]}"; do echo "- $l"; done
+            else echo "### Would delete (${#would[@]})"; for l in "${would[@]}"; do echo "- $l"; done; fi
+            echo; echo "### Kept (${#kept[@]})"; for l in "${kept[@]}"; do echo "- $l"; done
+            if [ "${#errors[@]}" -gt 0 ]; then echo; echo "### Errors (${#errors[@]})"; for l in "${errors[@]}"; do echo "- $l"; done; fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          cat report.md
+
+      - name: Answer on the issue and close it
+        if: always() && github.event_name == 'issues'
+        env:
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -uo pipefail
+          [ -s report.md ] || echo "cleanup-branches failed; see the run log" > report.md
+          head -c 60000 report.md > body.md
+          gh api -X POST "repos/$FORK/issues/$ISSUE/comments" -F body=@body.md > /dev/null
+          gh api -X PATCH "repos/$FORK/issues/$ISSUE" -f state=closed > /dev/null
